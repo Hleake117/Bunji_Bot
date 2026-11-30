@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 import sqlite3
 import statistics
 import threading
@@ -145,12 +146,19 @@ class Paper:
             "SELECT qty, limit_price FROM orders WHERE status = 'pending' AND type = 'limit'"))
 
     # ---------- orders ----------
-    def preview(self, symbol: str, stop: float, target: float, order_type: str = "market",
-                limit_price: float | None = None, qty: int | None = None) -> dict:
+    def preview(self, symbol: str, stop: float, target: float | None, order_type: str = "market",
+                limit_price: float | None = None, qty: int | None = None, target_r: float | None = None) -> dict:
+        """`target_r` sets the target that many R above the expected fill instead of a fixed price,
+        so spread and slippage don't shave reward:risk under your minimum."""
         cfg = self.cfg_fn()
         symbol = symbol.upper()
         last = self.price_fn(symbol)
         entry = float(limit_price) if order_type == "limit" else last + self._slip(cfg, last)
+        if target_r:
+            # round UP to the cent: rounding down would leave reward:risk a hair under target_r
+            target = math.ceil(round((entry + target_r * (entry - stop)) * 100, 6)) / 100 if entry > stop else entry
+        if target is None:
+            raise ValueError("give a target or target_r")
         cash = self.account()["cash"] - self._reserved_cash()
         sz = risk.size(cfg, entry, stop, cash)
         shares = int(qty) if qty else sz["shares"]
@@ -163,13 +171,15 @@ class Paper:
                 "max_loss": round(shares * (entry - stop), 2),
                 "reward_risk": round((target - entry) / (entry - stop), 2) if entry > stop else None}
 
-    def place(self, symbol: str, stop: float, target: float, order_type: str = "market",
+    def place(self, symbol: str, stop: float, target: float | None, order_type: str = "market",
               limit_price: float | None = None, qty: int | None = None, source: str = "manual",
-              setup: str | None = None, odds: dict | None = None, note: str | None = None) -> dict:
+              setup: str | None = None, odds: dict | None = None, note: str | None = None,
+              target_r: float | None = None) -> dict:
         with self.lock:
-            pv = self.preview(symbol, stop, target, order_type, limit_price, qty)
+            pv = self.preview(symbol, stop, target, order_type, limit_price, qty, target_r)
             if not pv["risk"]["ok"]:
                 return {"ok": False, "preview": pv}
+            target = pv["target"]
             now = self._iso()
             cur = self.db.execute(
                 "INSERT INTO orders (symbol, qty, type, limit_price, stop, target, status, created_at, updated_at,"

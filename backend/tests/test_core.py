@@ -112,6 +112,17 @@ def test_market_order_fills_with_spread_and_hits_target(feed_paper):
     assert c["r_multiple"] == pytest.approx((103 - 100.01) / 1.01, abs=1e-3)
 
 
+def test_target_r_is_measured_from_the_fill(feed_paper):
+    f, p = feed_paper
+    assert not p.place("ABC", stop=99.0, target=102.0)["ok"]        # 2R from 100, but fill 100.01: 1.97R
+    r = p.place("ABC", stop=99.0, target=None, target_r=2.0)
+    assert r["ok"] and r["preview"]["target"] == 102.03
+    assert p.snapshot()["open"][0]["target"] == 102.03
+    f.price = 321.99                                               # 2R lands between cents: round up, still passes
+    pv = p.preview("XYZ", stop=314.91, target=None, target_r=2.0)
+    assert pv["reward_risk"] >= 2.0 and not any("reward:risk" in x for x in pv["risk"]["reasons"])
+
+
 def test_bar_touching_stop_and_target_counts_as_stop(feed_paper):
     f, p = feed_paper
     p.place("ABC", stop=99.0, target=103.0)
@@ -211,6 +222,59 @@ def test_phone_gate_lets_this_pc_in_and_blocks_others(monkeypatch):
     assert phone.get("/api/config").status_code == 200              # cookie remembered
     monkeypatch.setattr(api, "PHONE_KEY", "")
     assert TestClient(api.app, client=("192.168.1.50", 5000)).get("/api/config?key=").status_code == 401
+
+
+# ---------- practice replay ----------
+def practice_day(after):
+    """OR 99-102, trigger bar 9:45 closes 102.4 (bar 3), then `after` bars from 9:50 on."""
+    bs = OR_BARS + [bar(9, 45, 101.5, 102.6, 101.4, 102.4)]
+    m = 50
+    for o, h, l, c in after:
+        bs.append(bar(9 + m // 60, m % 60, o, h, l, c))
+        m += 5
+    return bs
+
+
+@pytest.fixture
+def practice_with(tmp_path):
+    from bunji.practice import Practice
+
+    def make(after):
+        bs = practice_day(after)
+        return Practice(tmp_path / "pr.db", bars_fn=lambda s: bs, cfg_fn=lambda: dict(CFG))
+    return make
+
+
+def test_practice_target_from_fill_and_hit(practice_with):
+    pr = practice_with([(102.4, 103, 102, 102.9), (102.9, 106.5, 102.8, 106.3)])
+    r = pr.trade("ABC", DAY.isoformat(), 3, stop=100.5, target_r=2.0)
+    assert r["ok"], r["risk"]
+    assert r["entry"] == 102.41 and r["target"] == 106.23           # 2R from the fill, not the trigger
+    assert r["reason"] == "target" and r["exit_bar"] == 5 and r["exit_time"] == "10:00"
+    assert r["on_signal"] and r["r"] == pytest.approx(2.0, abs=0.01)
+    assert pr.history()["summary"]["trades"] == 1
+
+
+def test_practice_plan_target_blocked_by_slippage(practice_with):
+    pr = practice_with([(102.4, 103, 102, 102.9)])
+    r = pr.trade("ABC", DAY.isoformat(), 3, stop=100.5, target=106.2)
+    assert not r["ok"] and any("reward:risk" in x for x in r["risk"]["reasons"])
+    assert pr.history()["summary"]["trades"] == 0
+
+
+def test_practice_stop_first_and_flat(practice_with):
+    pr = practice_with([(102, 107, 100, 101)])                     # touches both: stop wins
+    r = pr.trade("ABC", DAY.isoformat(), 3, stop=100.5, target_r=2.0)
+    assert r["reason"] == "stop" and r["exit"] == 100.49
+    pr2 = practice_with([(102.4, 102.8, 102.0, 102.6)])            # day ends: out at the last close
+    r2 = pr2.trade("ABC", DAY.isoformat(), 3, stop=100.5, target_r=2.0, record=False)
+    assert r2["reason"] == "flat by close" and r2["exit_bar"] == 4
+
+
+def test_practice_refuses_entry_before_window(practice_with):
+    pr = practice_with([(102.4, 103, 102, 102.9)])
+    r = pr.trade("ABC", DAY.isoformat(), 1, stop=99.5, target_r=2.0)   # 9:40 close
+    assert not r["ok"] and any("before 09:45" in x for x in r["risk"]["reasons"])
 
 
 def test_stats():

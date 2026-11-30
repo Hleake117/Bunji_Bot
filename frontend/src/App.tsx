@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, fmt, type Market as MarketT, type PaperState, type Signals as SignalsT, type Status } from './api'
+import { AskBunji } from './components/AskBunji'
 import { Detail } from './views/Detail'
 import { Feed } from './views/Feed'
 import { Market } from './views/Market'
 import { Paper } from './views/Paper'
+import { Practice } from './views/Practice'
 import { Settings } from './views/Settings'
 import { Signals } from './views/Signals'
 
-type Tab = 'feed' | 'signals' | 'chart' | 'paper' | 'market' | 'settings'
+type Tab = 'feed' | 'signals' | 'chart' | 'paper' | 'practice' | 'market' | 'settings'
 
 export default function App() {
   const [tab, setTab] = useState<Tab>('feed')
+  const [askOpen, setAskOpen] = useState(false)
+  const [askSeed, setAskSeed] = useState<string | null>(null)
+  const ask = (q: string | null) => { setAskSeed(q); setAskOpen(true) }
   const [symbol, setSymbol] = useState<string | null>(null)
   const [status, setStatus] = useState<Status | null>(null)
   const [signals, setSignals] = useState<SignalsT | null>(null)
@@ -59,7 +64,7 @@ export default function App() {
       <header className="top">
         <div className="brand">Bunji <span className="badge">PAPER</span></div>
         <nav role="tablist" aria-label="Sections">
-          {([['feed', 'Feed'], ['signals', 'Signals'], ['chart', symbol ? `Chart · ${symbol}` : 'Chart'], ['paper', 'Paper trading'], ['market', 'Market'], ['settings', 'Settings']] as [Tab, string][])
+          {([['feed', 'Feed'], ['signals', 'Signals'], ['chart', symbol ?? 'Stock'], ['paper', 'Paper'], ['practice', 'Practice'], ['market', 'Market'], ['settings', 'Settings']] as [Tab, string][])
             .map(([k, label]) => (
               <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''}
                 disabled={k === 'chart' && !symbol} onClick={() => setTab(k)}>{label}</button>
@@ -77,11 +82,14 @@ export default function App() {
       <main>
         {tab === 'feed' && <Feed onOpen={open} />}
         {tab === 'signals' && <Signals data={signals} onOpen={open} onScan={scan} scanning={scanning || !!status?.scanning} />}
-        {tab === 'chart' && symbol && <Detail key={symbol} symbol={symbol} onTraded={() => { loadPaper(); }} />}
+        {tab === 'chart' && symbol && <Detail key={symbol} symbol={symbol} onTraded={() => { loadPaper(); }} onAsk={ask} />}
         {tab === 'paper' && <Paper state={paper} refresh={loadPaper} onOpen={open} />}
+        {tab === 'practice' && <Practice />}
         {tab === 'market' && <Market data={market} err={marketErr} />}
         {tab === 'settings' && <Settings />}
       </main>
+      {!askOpen && <button className="ask-fab" onClick={() => ask(null)} aria-label="Ask Bunji">Ask Bunji</button>}
+      <AskBunji open={askOpen} onClose={() => setAskOpen(false)} symbol={tab === 'chart' ? symbol : null} seed={askSeed} />
       <footer className="muted small">
         Education and tooling, not financial advice. Simulated money only. Prices are free Yahoo data and can lag.
         You place every real order yourself.

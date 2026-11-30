@@ -1,7 +1,8 @@
 import { useEffect, useRef } from 'react'
 import {
   CandlestickSeries, ColorType, HistogramSeries, LineSeries, LineStyle, createChart, createSeriesMarkers,
-  type IChartApi, type UTCTimestamp,
+  type IChartApi, type IPriceLine, type ISeriesApi, type ISeriesMarkersPluginApi, type SeriesMarker, type Time,
+  type UTCTimestamp,
 } from 'lightweight-charts'
 import type { Bar } from '../api'
 
@@ -16,12 +17,28 @@ const toNY = (ts: number) => (ts + nyOffset(ts)) as UTCTimestamp
 
 const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim()
 
-export type Level = { price: number; label: string; kind: 'range' | 'entry' | 'stop' | 'target' }
+export type Level = { price: number; label: string; kind: 'range' | 'entry' | 'stop' | 'target' | 'position' }
+/** A marker at a moment in time; it snaps to the bar that contains it. */
+export type Mark = { time: number; kind: 'trigger' | 'buy' | 'sell-win' | 'sell-loss'; text: string }
 
-export function PriceChart({ bars, levels, triggerTime, height = 380 }:
-  { bars: Bar[]; levels: Level[]; triggerTime?: number; height?: number }) {
+type Parts = {
+  chart: IChartApi
+  candles: ISeriesApi<'Candlestick'>
+  vol: ISeriesApi<'Histogram'>
+  markers: ISeriesMarkersPluginApi<Time>
+  lines: IPriceLine[]
+}
+
+export function PriceChart({ bars, levels = [], marks = [], daily = false, height = 380, fitKey = '', follow = false,
+  label = '5-minute candlestick chart with the opening range, entry, stop and target levels' }: {
+  bars: Bar[]; levels?: Level[]; marks?: Mark[]; daily?: boolean; height?: number
+  /** Re-fit the view when this changes (new symbol or range). */ fitKey?: string
+  /** Keep the newest bar in view on every update (practice replay). */ follow?: boolean
+  label?: string
+}) {
   const ref = useRef<HTMLDivElement>(null)
-  const chartRef = useRef<IChartApi | null>(null)
+  const parts = useRef<Parts | null>(null)
+  const fitted = useRef<string | null>(null)
 
   useEffect(() => {
     if (!ref.current) return
@@ -35,34 +52,67 @@ export function PriceChart({ bars, levels, triggerTime, height = 380 }:
       crosshair: { mode: 0 },
       autoSize: true,
     })
-    chartRef.current = chart
     const up = css('--up'), down = css('--down')
     const candles = chart.addSeries(CandlestickSeries, {
       upColor: up, downColor: down, borderUpColor: up, borderDownColor: down, wickUpColor: up, wickDownColor: down,
     })
-    candles.setData(bars.map(b => ({ time: toNY(b.time), open: b.o, high: b.h, low: b.l, close: b.c })))
     const vol = chart.addSeries(HistogramSeries, { priceScaleId: 'vol', priceFormat: { type: 'volume' }, lastValueVisible: false, priceLineVisible: false })
     chart.priceScale('vol').applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } })
-    vol.setData(bars.map(b => ({ time: toNY(b.time), value: b.v, color: b.c >= b.o ? css('--up-soft') : css('--down-soft') })))
+    parts.current = { chart, candles, vol, markers: createSeriesMarkers(candles, []), lines: [] }
+    fitted.current = null
+    return () => { chart.remove(); parts.current = null }
+  }, [height])
 
-    const colors = { range: css('--text-3'), entry: css('--accent'), stop: down, target: up }
-    for (const l of levels) {
-      candles.createPriceLine({
-        price: l.price, color: colors[l.kind], lineWidth: l.kind === 'range' ? 1 : 2,
-        lineStyle: l.kind === 'range' ? LineStyle.Dashed : LineStyle.Solid, axisLabelVisible: true, title: l.label,
-      })
+  useEffect(() => {
+    const p = parts.current
+    if (!p) return
+    p.chart.applyOptions({ timeScale: { timeVisible: !daily } })
+    p.candles.setData(bars.map(b => ({ time: toNY(b.time), open: b.o, high: b.h, low: b.l, close: b.c })))
+    p.vol.setData(bars.map(b => ({ time: toNY(b.time), value: b.v, color: b.c >= b.o ? css('--up-soft') : css('--down-soft') })))
+    if (follow || fitted.current !== fitKey) {
+      p.chart.timeScale().fitContent()
+      fitted.current = fitKey
     }
-    if (triggerTime) {
-      createSeriesMarkers(candles, [{ time: toNY(triggerTime), position: 'belowBar', color: colors.entry, shape: 'arrowUp', text: 'trigger' }])
-    }
-    // keep a flat reference series so an empty day still renders an axis
-    if (!bars.length) chart.addSeries(LineSeries, {}).setData([])
-    chart.timeScale().fitContent()
-    return () => { chart.remove(); chartRef.current = null }
-  }, [bars, levels, triggerTime, height])
+  }, [bars, daily, fitKey, follow])
 
-  return <div ref={ref} className="chart" style={{ height }} role="img"
-    aria-label="5-minute candlestick chart with the opening range, entry, stop and target levels" />
+  useEffect(() => {
+    const p = parts.current
+    if (!p) return
+    for (const l of p.lines) p.candles.removePriceLine(l)
+    const colors = { range: css('--text-3'), entry: css('--accent'), stop: css('--down'), target: css('--up'), position: css('--accent') }
+    p.lines = levels.map(l => p.candles.createPriceLine({
+      price: l.price, color: colors[l.kind], lineWidth: l.kind === 'range' ? 1 : 2,
+      lineStyle: l.kind === 'range' ? LineStyle.Dashed : l.kind === 'position' ? LineStyle.Dotted : LineStyle.Solid,
+      axisLabelVisible: true, title: l.label,
+    }))
+  }, [levels, bars])
+
+  useEffect(() => {
+    const p = parts.current
+    if (!p) return
+    const times = bars.map(b => b.time)
+    const snap = (t: number) => {          // the bar that contains t (markers must sit on a bar)
+      let lo = 0, hi = times.length - 1, ans = -1
+      while (lo <= hi) { const mid = (lo + hi) >> 1; if (times[mid] <= t) { ans = mid; lo = mid + 1 } else hi = mid - 1 }
+      return ans < 0 ? null : times[ans]
+    }
+    const style = {
+      trigger: { color: css('--accent'), position: 'belowBar', shape: 'arrowUp' },
+      buy: { color: css('--accent'), position: 'belowBar', shape: 'arrowUp' },
+      'sell-win': { color: css('--up'), position: 'aboveBar', shape: 'arrowDown' },
+      'sell-loss': { color: css('--down'), position: 'aboveBar', shape: 'arrowDown' },
+    } as const
+    const out: SeriesMarker<Time>[] = []
+    for (const m of marks) {
+      const t = snap(m.time)
+      if (t == null || (times.length && m.time > times[times.length - 1] + (daily ? 86400 : 900))) continue
+      out.push({ time: toNY(t), text: m.text, ...style[m.kind] })
+    }
+    out.sort((a, b) => (a.time as number) - (b.time as number))
+    p.markers.setMarkers(out)
+  }, [marks, bars, daily])
+
+  return <div ref={ref} className="chart" style={{ height }} role="img" aria-label={label} />
 }
 
 export function EquityChart({ points, start }: { points: { t: string; equity: number }[]; start: number }) {

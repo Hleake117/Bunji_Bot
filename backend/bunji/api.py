@@ -11,15 +11,17 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import clock, config, data, scanner as scanner_mod, service
+from . import ask as ask_mod, clock, config, data, scanner as scanner_mod, service
 from .paper import Paper
+from .practice import Practice
 from .scanner import scanner
 
 paper = Paper()
+practice = Practice()
 
 
 @asynccontextmanager
@@ -113,6 +115,92 @@ def symbol(symbol: str):
     return service.symbol_view(symbol)
 
 
+@app.get("/api/symbol/{symbol}/chart")
+def symbol_chart(symbol: str, range: str = "1d"):  # noqa: A002 - query name the UI uses
+    try:
+        return service.chart_bars(symbol, range)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/symbol/{symbol}/activity")
+async def symbol_activity(symbol: str):
+    await asyncio.to_thread(paper.tick)
+    return await asyncio.to_thread(service.activity, paper, symbol)
+
+
+# ---------- practice replay ----------
+@app.get("/api/practice/days/{symbol}")
+async def practice_days(symbol: str):
+    return {"symbol": symbol.upper(), "days": await asyncio.to_thread(practice.days, symbol)}
+
+
+@app.get("/api/practice/random")
+async def practice_random():
+    try:
+        return await asyncio.to_thread(practice.random_pick, scanner_mod.universe())
+    except ValueError as e:
+        raise HTTPException(404, str(e))
+
+
+@app.get("/api/practice/session/{symbol}/{day}")
+async def practice_session(symbol: str, day: str):
+    try:
+        return await asyncio.to_thread(practice.session, symbol, day)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+class PracticeIn(BaseModel):
+    symbol: str = Field(min_length=1, max_length=10)
+    date: str
+    bar_index: int = Field(ge=0)
+    stop: float = Field(gt=0)
+    target: float | None = Field(default=None, gt=0)
+    target_r: float | None = Field(default=None, gt=0, le=10)
+    preview: bool = False
+
+
+@app.post("/api/practice/trade")
+async def practice_trade(body: PracticeIn):
+    try:
+        return await asyncio.to_thread(practice.trade, body.symbol, body.date, body.bar_index, body.stop,
+                                       body.target, not body.preview, body.target_r)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+
+
+@app.get("/api/practice/history")
+def practice_history():
+    return practice.history()
+
+
+@app.post("/api/practice/clear")
+def practice_clear():
+    practice.clear()
+    return {"ok": True}
+
+
+# ---------- Ask Bunji ----------
+class AskIn(BaseModel):
+    question: str = Field(min_length=1, max_length=2000)
+    history: list[dict] = Field(default_factory=list, max_length=20)
+    symbol: str | None = Field(default=None, max_length=10)
+
+
+@app.get("/api/ask/status")
+def ask_status():
+    return {"ready": ask_mod.credentials_ok(), "model": ask_mod.MODEL}
+
+
+@app.post("/api/ask")
+def ask(body: AskIn):
+    if not ask_mod.credentials_ok():
+        raise HTTPException(503, "Ask Bunji needs a Claude API key on this PC (see Settings).")
+    return StreamingResponse(ask_mod.stream_answer(paper, body.history, body.question, body.symbol),
+                             media_type="text/plain; charset=utf-8", headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/api/symbol/{symbol}/odds")
 async def symbol_odds(symbol: str, entry: float | None = None, stop: float | None = None,
                       target: float | None = None, seed: int = 19):
@@ -154,7 +242,8 @@ def put_config(changes: dict):
 class OrderIn(BaseModel):
     symbol: str = Field(min_length=1, max_length=10)
     stop: float = Field(gt=0)
-    target: float = Field(gt=0)
+    target: float | None = Field(default=None, gt=0)
+    target_r: float | None = Field(default=None, gt=0, le=10)  # target = this many R above the fill
     type: str = Field(default="market", pattern="^(market|limit)$")
     limit_price: float | None = Field(default=None, gt=0)
     qty: int | None = Field(default=None, gt=0)
@@ -162,13 +251,20 @@ class OrderIn(BaseModel):
     with_odds: bool = True
 
 
-def _odds_for(o: OrderIn) -> dict | None:
+def _check_order(o: OrderIn) -> None:
+    if o.type == "limit" and not o.limit_price:
+        raise HTTPException(400, "a limit order needs a limit price")
+    if not o.target and not o.target_r:
+        raise HTTPException(400, "give a target price or a target in R")
+
+
+def _odds_for(o: OrderIn, target: float) -> dict | None:
     if not o.with_odds:
         return None
     try:
         now = clock.now()
         entry = o.limit_price if o.type == "limit" else paper.price_fn(o.symbol.upper())
-        return service.plan_odds(o.symbol.upper(), {"entry": entry, "stop": o.stop, "target": o.target},
+        return service.plan_odds(o.symbol.upper(), {"entry": entry, "stop": o.stop, "target": target},
                                  service.entry_bar_for(now))
     except Exception:
         return None
@@ -176,18 +272,17 @@ def _odds_for(o: OrderIn) -> dict | None:
 
 @app.post("/api/paper/preview")
 def paper_preview(o: OrderIn):
-    if o.type == "limit" and not o.limit_price:
-        raise HTTPException(400, "a limit order needs a limit price")
-    return paper.preview(o.symbol, o.stop, o.target, o.type, o.limit_price, o.qty)
+    _check_order(o)
+    return paper.preview(o.symbol, o.stop, o.target, o.type, o.limit_price, o.qty, o.target_r)
 
 
 @app.post("/api/paper/orders")
 async def paper_order(o: OrderIn):
-    if o.type == "limit" and not o.limit_price:
-        raise HTTPException(400, "a limit order needs a limit price")
-    od = await asyncio.to_thread(_odds_for, o)
+    _check_order(o)
+    pv = await asyncio.to_thread(paper.preview, o.symbol, o.stop, o.target, o.type, o.limit_price, o.qty, o.target_r)
+    od = await asyncio.to_thread(_odds_for, o, pv["target"]) if pv["risk"]["ok"] else None
     return paper.place(o.symbol, o.stop, o.target, o.type, o.limit_price, o.qty, "manual",
-                       o.setup or "manual", od)
+                       o.setup or "manual", od, target_r=o.target_r)
 
 
 @app.post("/api/paper/orders/{order_id}/cancel")

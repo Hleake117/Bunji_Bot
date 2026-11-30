@@ -39,7 +39,11 @@ export type Status = {
 
 export type Bar = { time: number; o: number; h: number; l: number; c: number; v: number }
 
-export type SymbolView = SignalRow & { name: string; date: string; bars: Bar[]; session: Session }
+export type DayStats = { day_high: number | null; day_low: number | null; volume: number; dollar_volume: number
+  chg_5m: number | null; chg_30m: number | null; chg_day: number | null }
+export type SymbolView = SignalRow & { name: string; date: string; bars: Bar[]; session: Session; stats: DayStats }
+export type ChartRange = '1d' | '5d' | '1mo' | '6mo'
+export type ChartData = { symbol: string; range: ChartRange; interval: string; bars: Bar[] }
 
 export type Odds = {
   plan: { entry: number; stop: number; target: number }
@@ -87,6 +91,33 @@ export type PaperState = {
 
 export type Config = Record<string, number | string | boolean | string[]>
 
+export type Activity = {
+  symbol: string; open: Trade[]; pending: Order[]; closed: Trade[]
+  signals: { id: number; at: string; trigger_time: string; trigger_price: number; plan: Plan }[]
+  summary: { trades: number; wins: number; total_r: number; pnl: number }
+  account: { cash: number; equity: number }; today: { entries: number; risk_used: number }
+}
+
+export type PracticeSession = {
+  symbol: string; date: string; bars: Bar[]; session: Session; prev_close: number | null; or_bars: number
+  or_high: number | null; or_low: number | null; trigger: Trigger | null; plan: Plan | null
+  rules: { max_loss: number; min_rr: number; target_r: number }
+}
+export type PracticeResult = {
+  ok: boolean; id?: number; symbol: string; date: string; entry_bar: number; entry_time: string; entry: number
+  stop: number; target: number; qty: number; max_loss: number; risk: RiskCheck
+  sizing: { shares: number; binding: string }
+  exit?: number; exit_bar?: number; exit_time?: string; reason?: string; pnl?: number; r?: number | null; on_signal?: boolean
+}
+export type PracticeHistory = {
+  trades: { id: number; symbol: string; day: string; entry_time: string; entry: number; stop: number; target: number
+    qty: number; exit_time: string; exit: number; reason: string; r: number | null; pnl: number; on_signal: number }[]
+  summary: { trades: number; win_rate: number | null; avg_r: number | null; avg_win_r: number | null
+    avg_loss_r: number | null; total_r: number; pnl: number
+    by_entry: Record<'on_signal' | 'own', { trades: number; avg_r: number | null; win_rate: number | null }> }
+}
+export type ChatMsg = { role: 'user' | 'assistant'; content: string }
+
 type FeedBase = { id: number; at: string; symbol: string | null }
 export type FeedItem =
   | FeedBase & { kind: 'signal'; setup: string; trigger_time: string; trigger_price: number; vol_x_range: number | null
@@ -124,6 +155,34 @@ export const api = {
   saveUniverse: (symbols: string[]) => req<{ symbols: string[] }>('/api/universe', { method: 'PUT', body: JSON.stringify({ symbols }) }),
   paper: () => req<PaperState>('/api/paper'),
   feed: (after = 0) => req<{ items: FeedItem[] }>(`/api/feed?after=${after}&limit=200`),
+  chart: (s: string, range: ChartRange) => req<ChartData>(`/api/symbol/${encodeURIComponent(s)}/chart?range=${range}`),
+  activity: (s: string) => req<Activity>(`/api/symbol/${encodeURIComponent(s)}/activity`),
+  practiceDays: (s: string) => req<{ symbol: string; days: string[] }>(`/api/practice/days/${encodeURIComponent(s)}`),
+  practiceRandom: () => req<{ symbol: string; date: string }>('/api/practice/random'),
+  practiceSession: (s: string, d: string) => req<PracticeSession>(`/api/practice/session/${encodeURIComponent(s)}/${d}`),
+  practiceTrade: (b: { symbol: string; date: string; bar_index: number; stop: number; target?: number
+    target_r?: number; preview?: boolean }) => req<PracticeResult>('/api/practice/trade', body(b)),
+  practiceHistory: () => req<PracticeHistory>('/api/practice/history'),
+  practiceClear: () => req('/api/practice/clear', { method: 'POST' }),
+  askStatus: () => req<{ ready: boolean; model: string }>('/api/ask/status'),
+  /** Streams the answer; calls onText with each chunk. */
+  ask: async (question: string, history: ChatMsg[], symbol: string | null, onText: (t: string) => void,
+    signal?: AbortSignal) => {
+    const r = await fetch('/api/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' }, signal,
+      body: JSON.stringify({ question, history, symbol }) })
+    if (!r.ok || !r.body) {
+      let msg = `${r.status}`
+      try { msg = (await r.json()).detail ?? msg } catch { /* not json */ }
+      throw new Error(msg)
+    }
+    const reader = r.body.getReader()
+    const dec = new TextDecoder()
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      onText(dec.decode(value, { stream: true }))
+    }
+  },
   preview: (o: OrderIn) => req<Preview>('/api/paper/preview', body(o)),
   order: (o: OrderIn) => req<{ ok: boolean; order_id?: number; preview: Preview }>('/api/paper/orders', body(o)),
   cancel: (id: number) => req<{ ok: boolean }>(`/api/paper/orders/${id}/cancel`, { method: 'POST' }),
@@ -133,7 +192,7 @@ export const api = {
   reset: (starting_cash?: number) => req('/api/paper/reset', body({ starting_cash })),
 }
 
-export type OrderIn = { symbol: string; stop: number; target: number; type: 'market' | 'limit'
+export type OrderIn = { symbol: string; stop: number; target?: number; target_r?: number; type: 'market' | 'limit'
   limit_price?: number; qty?: number; setup?: string }
 
 export const fmt = {
@@ -142,5 +201,7 @@ export const fmt = {
   pct: (n: number | null | undefined) => (n == null ? '—' : `${n > 0 ? '+' : ''}${n.toFixed(2)}%`),
   r: (n: number | null | undefined) => (n == null ? '—' : `${n > 0 ? '+' : ''}${n.toFixed(2)}R`),
   time: (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleTimeString('en-US', { timeZone: 'America/New_York', hour: 'numeric', minute: '2-digit' }) : '—'),
+  big: (n: number | null | undefined) => (n == null ? '—' : n >= 1e9 ? `${(n / 1e9).toFixed(2)}B` : n >= 1e6
+    ? `${(n / 1e6).toFixed(1)}M` : n >= 1e3 ? `${(n / 1e3).toFixed(0)}K` : n.toFixed(0)),
   dt: (iso: string | null | undefined) => (iso ? new Date(iso).toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) : '—'),
 }

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import logging
 import threading
 import time
@@ -33,7 +34,62 @@ def symbol_view(symbol: str) -> dict:
         out["rvol"] = strategy.rvol(data.bars(symbol, "60d", "5m", ttl=1800), eval_at)
     except data.DataError:
         out["rvol"] = None
+    out["stats"] = day_stats(five, m["price"], m["prev_close"])
     return out
+
+
+def day_stats(five: list, last: float | None, prev_close: float | None) -> dict:
+    """The stat strip: day range, volume, and change over 5 min / 30 min / the day."""
+    def chg(n: int):
+        if len(five) <= n or not last:
+            return None
+        ref = five[-n - 1].c
+        return round(100 * (last / ref - 1), 2) if ref else None
+    return {
+        "day_high": max((b.h for b in five), default=None), "day_low": min((b.l for b in five), default=None),
+        "volume": sum(b.v for b in five), "dollar_volume": round(sum(b.v * b.c for b in five)),
+        "chg_5m": chg(1), "chg_30m": chg(6),
+        "chg_day": round(100 * (last / prev_close - 1), 2) if last and prev_close else None,
+    }
+
+
+RANGES = {"1d": ("5d", "5m"), "5d": ("5d", "15m"), "1mo": ("1mo", "1d"), "6mo": ("6mo", "1d")}
+
+
+def chart_bars(symbol: str, rng: str) -> dict:
+    """Bars for the chart's range buttons. 1D = the latest session's 5-minute bars."""
+    if rng not in RANGES:
+        raise ValueError(f"range must be one of {', '.join(RANGES)}")
+    yr, iv = RANGES[rng]
+    bs = data.bars(symbol.upper(), yr, iv, ttl=30 if iv.endswith("m") else 600)
+    if rng == "1d" and bs:
+        day = bs[-1].t.date()
+        bs = [b for b in bs if b.t.date() == day]
+    return {"symbol": symbol.upper(), "range": rng, "interval": iv, "bars": [b.as_dict() for b in bs]}
+
+
+def activity(paper: Paper, symbol: str) -> dict:
+    """Everything you and Bunji did in one stock: open position, working orders, past trades, signals."""
+    symbol = symbol.upper()
+    snap = paper.snapshot()
+    with paper.lock:
+        sig = [dict(r) for r in paper.db.execute(
+            "SELECT id, at, data FROM feed WHERE symbol = ? AND kind = 'signal' ORDER BY at DESC LIMIT 30", (symbol,))]
+    for s in sig:
+        s.update(json.loads(s.pop("data")))
+    closed = [t for t in snap["closed"] if t["symbol"] == symbol]
+    rs = [t["r_multiple"] for t in closed if t["r_multiple"] is not None]
+    return {
+        "symbol": symbol,
+        "open": [t for t in snap["open"] if t["symbol"] == symbol],
+        "pending": [o for o in snap["pending"] if o["symbol"] == symbol],
+        "closed": closed[:50],
+        "signals": sig,
+        "summary": {"trades": len(closed), "wins": sum(1 for r in rs if r > 0),
+                    "total_r": round(sum(rs), 2), "pnl": round(sum(t["pnl"] or 0 for t in closed), 2)},
+        "account": {"cash": snap["account"]["cash"], "equity": snap["account"]["equity"]},
+        "today": snap["today"],
+    }
 
 
 def plan_odds(symbol: str, plan: dict, entry_bar: int, day: dt.date | None = None,
@@ -124,8 +180,11 @@ def auto_trade(paper: Paper) -> list[str]:
                         f"{od['net_r'] if od else 'n/a'}R)")
             skips.append((sym, "no edge after costs" if od else "odds unavailable", od["net_r"] if od else None))
             continue
-        r = paper.place(sym, plan["stop"], plan["target"], "market", source="auto", setup="ORB 15m",
-                        odds=od, note=f"trigger {row['trigger']['time']} @ {row['trigger']['price']}")
+        # target = target_r x risk from the actual fill, not from the trigger close: otherwise spread
+        # and slippage shave reward:risk under the minimum and the risk check blocks the trade
+        r = paper.place(sym, plan["stop"], None, "market", source="auto", setup="ORB 15m",
+                        odds=od, note=f"trigger {row['trigger']['time']} @ {row['trigger']['price']}",
+                        target_r=plan["target_r"])
         if r["ok"]:
             msgs.append(f"auto: bought {r['preview']['qty']} {sym}")
         else:
