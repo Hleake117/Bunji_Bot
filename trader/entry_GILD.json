@@ -1,0 +1,22 @@
+{
+  "created_by": "trader-entry",
+  "symbol": "GILD",
+  "setup": "orb",
+  "side": "buy",
+  "date": "2026-11-24",
+  "status": "triggered",
+  "time": "10:15 AM",
+  "bar_start": "10:10",
+  "bar_index": 8,
+  "price": 176.25,
+  "level": 175.76,
+  "interval": "5m",
+  "opening_range": {
+    "high": 175.76,
+    "low": 171.14,
+    "minutes": 15
+  },
+  "source": "yahoo",
+  "checked_at": "2026-11-24T15:28:00Z",
+  "reason": "the 10:10 bar closed above the range high"
+}
