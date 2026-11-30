@@ -87,6 +87,17 @@ export type PaperState = {
 
 export type Config = Record<string, number | string | boolean | string[]>
 
+type FeedBase = { id: number; at: string; symbol: string | null }
+export type FeedItem =
+  | FeedBase & { kind: 'signal'; setup: string; trigger_time: string; trigger_price: number; vol_x_range: number | null
+      or_high: number | null; or_low: number | null; plan: Plan; rvol: number | null; day_pct: number | null; daily_setups: string[] }
+  | FeedBase & { kind: 'entry'; qty: number; price: number; stop: number; target: number; source: string
+      setup: string | null; risk_usd: number; target_first: number | null; net_r: number | null }
+  | FeedBase & { kind: 'exit'; qty: number; entry: number; price: number; reason: string; pnl: number
+      r: number | null; source: string; setup: string | null; entry_time: string }
+  | FeedBase & { kind: 'skip'; reason: string; net_r: number | null; source: string }
+  | FeedBase & { kind: 'expire'; qty: number; limit: number | null; source: string }
+
 async function req<T>(path: string, init?: RequestInit): Promise<T> {
   const r = await fetch(path, { headers: { 'Content-Type': 'application/json' }, ...init })
   if (!r.ok) {
@@ -112,6 +123,7 @@ export const api = {
   universe: () => req<{ symbols: string[] }>('/api/universe'),
   saveUniverse: (symbols: string[]) => req<{ symbols: string[] }>('/api/universe', { method: 'PUT', body: JSON.stringify({ symbols }) }),
   paper: () => req<PaperState>('/api/paper'),
+  feed: (after = 0) => req<{ items: FeedItem[] }>(`/api/feed?after=${after}&limit=200`),
   preview: (o: OrderIn) => req<Preview>('/api/paper/preview', body(o)),
   order: (o: OrderIn) => req<{ ok: boolean; order_id?: number; preview: Preview }>('/api/paper/orders', body(o)),
   cancel: (id: number) => req<{ ok: boolean }>(`/api/paper/orders/${id}/cancel`, { method: 'POST' }),

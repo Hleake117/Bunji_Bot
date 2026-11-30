@@ -5,10 +5,12 @@ import asyncio
 import csv
 import datetime as dt
 import io
+import os
+import secrets
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -30,6 +32,28 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Bunji", lifespan=lifespan)
+
+
+# ---------- phone access ----------
+# This PC (localhost) always gets in. Anything else on the network needs the phone key that
+# start.ps1 -Phone puts in BUNJI_PHONE_KEY; without a key set, other devices are refused outright.
+PHONE_KEY = os.environ.get("BUNJI_PHONE_KEY", "")
+LOCAL = {"127.0.0.1", "::1", "localhost", "testclient"}
+
+
+@app.middleware("http")
+async def phone_gate(request: Request, call_next):
+    host = request.client.host if request.client else ""
+    if host in LOCAL:
+        return await call_next(request)
+    given = request.query_params.get("key") or request.cookies.get("bunji_key") or ""
+    if not PHONE_KEY or not secrets.compare_digest(given.encode(), PHONE_KEY.encode()):
+        return PlainTextResponse("Bunji: open the phone link that start.ps1 -Phone printed on the PC.",
+                                 status_code=401)
+    resp = await call_next(request)
+    if request.query_params.get("key"):
+        resp.set_cookie("bunji_key", PHONE_KEY, max_age=365 * 86400, httponly=True, samesite="strict")
+    return resp
 
 
 @app.exception_handler(data.DataError)
@@ -60,8 +84,14 @@ def signals():
 @app.post("/api/scan")
 async def scan():
     res = await asyncio.to_thread(scanner.scan)
-    await asyncio.to_thread(service.auto_trade, paper)
+    await asyncio.to_thread(service.after_scan, paper)
     return res
+
+
+@app.get("/api/feed")
+def feed(after: int = 0, limit: int = 100):
+    """Live trade feed, newest first: signals, paper entries, exits, skips."""
+    return {"items": paper.feed(after, limit)}
 
 
 @app.get("/api/universe")
@@ -221,4 +251,7 @@ if DIST.exists():
     @app.get("/{path:path}")
     def spa(path: str):
         f = DIST / path
-        return FileResponse(f if path and f.is_file() else DIST / "index.html")
+        if path and f.is_file():
+            return FileResponse(f)
+        # index.html names the hashed bundles, so it must never be cached or an update won't show
+        return FileResponse(DIST / "index.html", headers={"Cache-Control": "no-cache"})

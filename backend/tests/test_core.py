@@ -167,6 +167,52 @@ def test_daily_trade_limit_blocks_fourth(feed_paper):
     assert not r["ok"] and any("trades today" in x for x in r["preview"]["risk"]["reasons"])
 
 
+def test_feed_records_entry_and_exit(feed_paper):
+    f, p = feed_paper
+    p.place("ABC", stop=99.0, target=103.0)
+    f.add(10, 1, 100.2, 103.5, 100, 103)
+    f.now = t(10, 3)
+    p.tick()
+    items = p.feed()
+    assert [i["kind"] for i in items] == ["exit", "entry"]          # newest first
+    ex, en = items
+    assert en["symbol"] == "ABC" and en["qty"] == 37 and en["risk_usd"] == pytest.approx(37 * 1.01)
+    assert ex["reason"] == "target" and ex["r"] > 2.9 and ex["at"].startswith("2026-11-24T10:02")
+    assert p.feed(after=en["id"])[0]["id"] == ex["id"] and len(p.feed(after=ex["id"])) == 0
+    p.feed_add("signal", "OLD", {}, t(9, 55))                      # recorded late, happened first
+    assert p.feed()[-1]["symbol"] == "OLD"
+
+
+def test_record_signals_once_per_symbol_per_day(feed_paper, monkeypatch):
+    from bunji import service
+    from bunji.scanner import scanner
+    f, p = feed_paper
+    row = {"symbol": "XYZ", "status": "triggered", "trigger": {"time": "09:55", "price": 102.4, "bar_index": 4},
+           "plan": {"entry": 102.4, "stop": 100.5, "target": 106.2, "risk_per_share": 1.9, "target_r": 2.0}}
+    monkeypatch.setattr(scanner, "result", {"as_of": t(10, 0).isoformat(), "rows": [row]})
+    monkeypatch.setattr(clock, "now", lambda tz=None: t(10, 0))
+    assert service.record_signals(p) == 1
+    assert service.record_signals(p) == 0
+    sig = p.feed()[0]
+    assert sig["kind"] == "signal" and sig["at"].startswith("2026-11-24T09:55") and sig["plan"]["stop"] == 100.5
+
+
+def test_phone_gate_lets_this_pc_in_and_blocks_others(monkeypatch):
+    from fastapi.testclient import TestClient
+    from bunji import api
+    monkeypatch.setattr(api, "PHONE_KEY", "s3cret")
+    local = TestClient(api.app)
+    assert local.get("/api/config").status_code == 200
+    phone = TestClient(api.app, client=("192.168.1.50", 5000))
+    assert phone.get("/api/config").status_code == 401
+    assert phone.get("/api/config?key=wrong").status_code == 401
+    r = phone.get("/api/config?key=s3cret")
+    assert r.status_code == 200 and "bunji_key" in r.cookies
+    assert phone.get("/api/config").status_code == 200              # cookie remembered
+    monkeypatch.setattr(api, "PHONE_KEY", "")
+    assert TestClient(api.app, client=("192.168.1.50", 5000)).get("/api/config?key=").status_code == 401
+
+
 def test_stats():
     closed = [{"r_multiple": 2.0, "pnl": 40, "exit_time": "a", "exit_reason": "target", "odds": None},
               {"r_multiple": -1.0, "pnl": -20, "exit_time": "b", "exit_reason": "stop", "odds": None}]

@@ -6,4 +6,5 @@ frontend/dist/
 trader/paper.db
 trader/paper.db-journal
 trader/universe.txt
+trader/.phone_key
 .claude/

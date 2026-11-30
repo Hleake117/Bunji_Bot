@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useState } from 'react'
 import { api, fmt, type Market as MarketT, type PaperState, type Signals as SignalsT, type Status } from './api'
 import { Detail } from './views/Detail'
+import { Feed } from './views/Feed'
 import { Market } from './views/Market'
 import { Paper } from './views/Paper'
 import { Settings } from './views/Settings'
 import { Signals } from './views/Signals'
 
-type Tab = 'signals' | 'chart' | 'paper' | 'market' | 'settings'
+type Tab = 'feed' | 'signals' | 'chart' | 'paper' | 'market' | 'settings'
 
 export default function App() {
-  const [tab, setTab] = useState<Tab>('signals')
+  const [tab, setTab] = useState<Tab>('feed')
   const [symbol, setSymbol] = useState<string | null>(null)
   const [status, setStatus] = useState<Status | null>(null)
   const [signals, setSignals] = useState<SignalsT | null>(null)
@@ -58,7 +59,7 @@ export default function App() {
       <header className="top">
         <div className="brand">Bunji <span className="badge">PAPER</span></div>
         <nav role="tablist" aria-label="Sections">
-          {([['signals', 'Signals'], ['chart', symbol ? `Chart · ${symbol}` : 'Chart'], ['paper', 'Paper trading'], ['market', 'Market'], ['settings', 'Settings']] as [Tab, string][])
+          {([['feed', 'Feed'], ['signals', 'Signals'], ['chart', symbol ? `Chart · ${symbol}` : 'Chart'], ['paper', 'Paper trading'], ['market', 'Market'], ['settings', 'Settings']] as [Tab, string][])
             .map(([k, label]) => (
               <button key={k} role="tab" aria-selected={tab === k} className={tab === k ? 'on' : ''}
                 disabled={k === 'chart' && !symbol} onClick={() => setTab(k)}>{label}</button>
@@ -74,6 +75,7 @@ export default function App() {
         </div>
       </header>
       <main>
+        {tab === 'feed' && <Feed onOpen={open} />}
         {tab === 'signals' && <Signals data={signals} onOpen={open} onScan={scan} scanning={scanning || !!status?.scanning} />}
         {tab === 'chart' && symbol && <Detail key={symbol} symbol={symbol} onTraded={() => { loadPaper(); }} />}
         {tab === 'paper' && <Paper state={paper} refresh={loadPaper} onOpen={open} />}

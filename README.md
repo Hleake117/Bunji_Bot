@@ -13,10 +13,17 @@ money on live prices** to measure how accurate it really is. You place every rea
 Opens http://localhost:8000. First run sets up the Python environment and builds the UI.
 For UI development with live reload: `.\start.ps1 -Dev` (UI on :5173, API on :8000).
 
+**On your phone:** `.\start.ps1 -Phone` also serves Bunji to devices on the same Wi-Fi and prints a
+private link (`http://<this-PC>:8000/?key=…`). Open it once on the phone; it remembers the key.
+Without the key, other devices get "401". The key lives in `trader/.phone_key` (not in git); delete it
+to issue a new one. The PC must stay on and awake, and Windows may ask to allow Python through the
+firewall (choose Private networks only). Some office and guest Wi-Fi block device-to-device traffic.
+
 ## What's in the app
 
 | Tab | What it does |
 | --- | --- |
+| **Feed** | Live, newest-first stream of what happens: every opening-range breakout as it triggers, each paper entry (with risk and odds), each exit (target, stop, flat-by-close, with R and $), and signals the auto-trader passed on and why. Today's tally at the top; tap a card for its chart. Built for a phone. |
 | **Signals** | Scans ~125 liquid stocks every 3 minutes during the session. "Look at now" shows fresh triggers (≤10 min old, ≤0.5R past entry) and charts within 0.5 % of their range high. |
 | **Chart** | 5-minute candles with the opening range, entry, stop and target; relative volume; the plan; **Run the odds** (10,000 replays + the rule's own 60-day history, net of costs); and a paper-trade ticket that sizes and risk-checks the order. |
 | **Paper trading** | Simulated account: open positions with live R, working orders, closed trades, equity curve, win rate / expectancy / profit factor / drawdown, and **calibration**: what the odds predicted vs. what happened. **Auto-trader** takes every fresh trigger on paper so the strategy is tested without your bias. |

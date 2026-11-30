@@ -60,6 +60,38 @@ def entry_bar_for(now: dt.datetime) -> int:
     return max(0, minutes // 5 - 1)
 
 
+def record_signals(paper: Paper) -> int:
+    """Put each stock's first ORB trigger of the day on the feed, stamped at the trigger bar's close."""
+    now = clock.now()
+    res = scanner.result
+    if not res.get("as_of") or dt.datetime.fromisoformat(res["as_of"]).date() != now.date():
+        return 0
+    added = 0
+    with paper.lock:
+        for row in res.get("rows", []):
+            if row.get("status") != "triggered" or not row.get("plan") or not row.get("trigger"):
+                continue
+            sym = row["symbol"]
+            if paper.has_feed("signal", sym, now.date()):
+                continue
+            trig = row["trigger"]
+            at = dt.datetime.combine(now.date(), clock.parse_hhmm(trig["time"]), clock.NY)
+            paper.feed_add("signal", sym, {
+                "setup": "ORB 15m", "trigger_time": trig["time"], "trigger_price": trig["price"],
+                "vol_x_range": trig.get("vol_x_range"), "or_high": row.get("or_high"), "or_low": row.get("or_low"),
+                "plan": row["plan"], "rvol": row.get("rvol"), "day_pct": row.get("day_pct"),
+                "daily_setups": row.get("daily_setups") or []}, at)
+            added += 1
+        if added:
+            paper.db.commit()
+    return added
+
+
+def after_scan(paper: Paper) -> list[str]:
+    record_signals(paper)
+    return auto_trade(paper)
+
+
 def auto_trade(paper: Paper) -> list[str]:
     """Take fresh ORB triggers on paper, exactly like a disciplined trader following the rules.
     Fresh = triggered within the last 10 minutes; price not already more than 0.5R past the entry."""
@@ -70,6 +102,7 @@ def auto_trade(paper: Paper) -> list[str]:
     if clock.market_status(now)["state"] != "open":
         return []
     msgs = []
+    skips: list[tuple[str, str, float | None]] = []
     res = scanner.result
     for row in res.get("rows", []):
         if row.get("status") != "triggered" or not row.get("plan"):
@@ -89,6 +122,7 @@ def auto_trade(paper: Paper) -> list[str]:
         if acct["auto_require_edge"] and (not od or od["net_r"] <= 0):
             msgs.append(f"auto: skipped {sym} (no edge after costs: "
                         f"{od['net_r'] if od else 'n/a'}R)")
+            skips.append((sym, "no edge after costs" if od else "odds unavailable", od["net_r"] if od else None))
             continue
         r = paper.place(sym, plan["stop"], plan["target"], "market", source="auto", setup="ORB 15m",
                         odds=od, note=f"trigger {row['trigger']['time']} @ {row['trigger']['price']}")
@@ -96,6 +130,7 @@ def auto_trade(paper: Paper) -> list[str]:
             msgs.append(f"auto: bought {r['preview']['qty']} {sym}")
         else:
             msgs.append(f"auto: {sym} blocked: {'; '.join(r['preview']['risk']['reasons'])}")
+            skips.append((sym, "risk check: " + "; ".join(r["preview"]["risk"]["reasons"]), od["net_r"] if od else None))
             if "trades today" in " ".join(r["preview"]["risk"]["reasons"]):
                 break
     if msgs:
@@ -103,6 +138,9 @@ def auto_trade(paper: Paper) -> list[str]:
             for m in msgs:
                 if m.startswith("auto: skipped") or "blocked" in m:
                     paper.log("auto", m[6:])
+            for sym, why, net_r in skips:  # the scan repeats every 3 min: one skip card per stock per day
+                if not paper.has_feed("skip", sym, now.date()):
+                    paper.feed_add("skip", sym, {"reason": why, "net_r": net_r, "source": "auto"})
             paper.db.commit()
     return msgs
 
@@ -124,7 +162,7 @@ async def background_loop(paper: Paper, stop: asyncio.Event) -> None:
             if st["state"] == "open" and time.time() - last_scan > 180:
                 await asyncio.to_thread(scanner.scan)
                 last_scan = time.time()
-                await asyncio.to_thread(auto_trade, paper)
+                await asyncio.to_thread(after_scan, paper)
         except Exception as e:  # keep the loop alive; the UI shows the last error
             log.warning("background loop: %s", e)
         try:

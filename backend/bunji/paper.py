@@ -37,7 +37,12 @@ CREATE TABLE IF NOT EXISTS trades (id INTEGER PRIMARY KEY AUTOINCREMENT, order_i
   odds TEXT, fees REAL NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS events (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL,
   message TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS feed (id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, kind TEXT NOT NULL,
+  symbol TEXT, data TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS feed_kind_symbol ON feed (kind, symbol, at);
 """
+# Feed kinds: signal (ORB triggered), entry (paper buy filled), exit (target / stop / flat / manual),
+# skip (auto-trader passed on a signal), expire (limit order never filled).
 
 # Price source: (symbol) -> latest price, and (symbol) -> today's 1-minute bars. Swappable in tests.
 PriceFn = Callable[[str], float]
@@ -80,13 +85,30 @@ class Paper:
     def log(self, kind: str, message: str) -> None:
         self.db.execute("INSERT INTO events (at, kind, message) VALUES (?,?,?)", (self._iso(), kind, message))
 
+    def feed_add(self, kind: str, symbol: str | None, data: dict, at: dt.datetime | None = None) -> None:
+        self.db.execute("INSERT INTO feed (at, kind, symbol, data) VALUES (?,?,?,?)",
+                        (self._iso(at), kind, symbol, json.dumps(data)))
+
+    def feed(self, after: int = 0, limit: int = 100) -> list[dict]:
+        """Newest first by event time. `after` returns only items with a larger id (for polling)."""
+        with self.lock:
+            rows = self.db.execute("SELECT * FROM feed WHERE id > ? ORDER BY at DESC, id DESC LIMIT ?",
+                                   (after, max(1, min(limit, 500)))).fetchall()
+        return [{"id": r["id"], "at": r["at"], "kind": r["kind"], "symbol": r["symbol"], **json.loads(r["data"])}
+                for r in rows]
+
+    def has_feed(self, kind: str, symbol: str, day: dt.date) -> bool:
+        return bool(self.db.execute("SELECT 1 FROM feed WHERE kind = ? AND symbol = ? AND substr(at,1,10) = ?",
+                                    (kind, symbol, day.isoformat())).fetchone())
+
     def account(self) -> dict:
         return dict(self.db.execute("SELECT * FROM account WHERE id = 1").fetchone())
 
     def reset(self, starting_cash: float | None = None) -> None:
         with self.lock:
             cash = float(starting_cash or self.cfg_fn().get("budget", 5000))
-            self.db.executescript("DELETE FROM orders; DELETE FROM trades; DELETE FROM events; DELETE FROM account;")
+            self.db.executescript("DELETE FROM orders; DELETE FROM trades; DELETE FROM events; DELETE FROM feed;"
+                                  " DELETE FROM account;")
             self.db.execute("INSERT INTO account (id, starting_cash, cash, created_at) VALUES (1,?,?,?)",
                             (cash, cash, self._iso()))
             self.log("reset", f"paper account reset to ${cash:,.2f}")
@@ -184,6 +206,11 @@ class Paper:
              round(price - o["stop"], 4), o["source"], o["setup"], o["odds"], fee))
         self.db.execute("UPDATE account SET cash = cash - ? WHERE id = 1", (o["qty"] * price + fee,))
         self.log("fill", f"bought {o['qty']} {o['symbol']} @ {price:.2f}")
+        od = json.loads(o["odds"]) if o["odds"] else None
+        self.feed_add("entry", o["symbol"], {
+            "qty": o["qty"], "price": price, "stop": o["stop"], "target": o["target"], "source": o["source"],
+            "setup": o["setup"], "risk_usd": round(o["qty"] * (price - o["stop"]), 2),
+            "target_first": od.get("target_first") if od else None, "net_r": od.get("net_r") if od else None}, at)
 
     def _exit(self, trade: sqlite3.Row, price: float, at: dt.datetime, reason: str) -> None:
         cfg = self.cfg_fn()
@@ -199,6 +226,9 @@ class Paper:
         r_txt = f" ({r:+.2f}R)" if r is not None else ""
         self.log("exit", f"sold {trade['qty']} {trade['symbol']} @ {price:.2f} ({reason}): "
                          f"{'+' if pnl >= 0 else ''}{pnl:.2f}{r_txt}")
+        self.feed_add("exit", trade["symbol"], {
+            "qty": trade["qty"], "entry": trade["entry_price"], "price": price, "reason": reason, "pnl": pnl,
+            "r": r, "source": trade["source"], "setup": trade["setup"], "entry_time": trade["entry_time"]}, at)
 
     def close_trade(self, trade_id: int, reason: str = "manual") -> bool:
         with self.lock:
@@ -227,6 +257,8 @@ class Paper:
                     self.db.execute("UPDATE orders SET status = 'expired', updated_at = ? WHERE id = ?",
                                     (self._iso(), o["id"]))
                     self.log("expire", f"order #{o['id']} {o['symbol']} expired unfilled")
+                    self.feed_add("expire", o["symbol"], {"qty": o["qty"], "limit": o["limit_price"],
+                                                          "source": o["source"]})
                     continue
                 for b in self._bars_after(o["symbol"], created, now):
                     if b.l <= o["limit_price"]:
