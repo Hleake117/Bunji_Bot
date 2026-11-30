@@ -64,6 +64,12 @@ Positive expectancy after costs over 50–100+ trades, drawdowns within my limit
 followed on 90%+ of trades. Paper until then, then small real size, scaling up only as the
 record holds.
 
+## The Bunji app (paper only)
+`.\start.ps1` runs it on http://localhost:8000 (FastAPI backend in backend/, React UI in frontend/,
+see README.md). It reads the same trader/config.json. Simulated trades live in trader/paper.db; the
+Paper trading tab's stats and calibration (odds predicted vs. actual) feed the weekly review. Run
+`.venv\Scripts\python.exe -m pytest backend` after changing any fill, sizing or risk logic.
+
 ## Daily routine (ET)
 ~8:30 pre-market scan (trader-scanner daily) + news → 9:30–9:45 wait for the opening range
 → ~10:00–10:15 ORB scan → plan, Time Machine, size and risk-check any trigger
